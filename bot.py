@@ -44,7 +44,8 @@ ADMIN_ID = int(os.environ["ADMIN_ID"])
 DATA_DIR = os.getenv("DATA_DIR", ".")
 BUY_INTERVAL = float(os.getenv("BUY_INTERVAL", "0.2"))  # seconds between buy attempts
 POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "1.0"))  # OTP poll (one call for all orders)
-MAX_INFLIGHT = int(os.getenv("MAX_INFLIGHT", "30"))  # max parallel create requests
+MAX_INFLIGHT = int(os.getenv("MAX_INFLIGHT", "60"))  # max parallel create requests
+MAX_RATE = float(os.getenv("MAX_RATE", "40"))  # max create requests per second (site limit: 50/s)
 
 bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 api = SMSCode(SMSCODE_TOKEN)
@@ -324,7 +325,9 @@ class Engine:
         outbox.send(f"{text}\n{stats_text()}")  # queued after every number already bought
 
     async def _loop(self):
-        i = 0
+        """Never exits on its own: 'no number available' is normal and just means try again.
+        Every country is tried in parallel each tick, so a number that shows up in any
+        country is bought on the very next tick."""
         nxt = time.monotonic()
         while self.running:
             now = time.monotonic()
@@ -332,13 +335,15 @@ class Engine:
                 await asyncio.sleep(self.pause_until - now)
                 nxt = time.monotonic()
                 continue
-            if not self.sem.locked():
-                t = self.targets[i % len(self.targets)]
-                i += 1
+            # each country every BUY_INTERVAL; stretched only if that would pass MAX_RATE req/s
+            interval = max(BUY_INTERVAL, len(self.targets) / MAX_RATE)
+            for t in self.targets:
+                if self.sem.locked():
+                    break
                 task = asyncio.create_task(self._buy(t))
                 self.tasks.add(task)
                 task.add_done_callback(self.tasks.discard)
-            nxt += BUY_INTERVAL
+            nxt += interval
             delay = nxt - time.monotonic()
             if delay < -1:  # fell behind, don't burst to catch up
                 nxt = time.monotonic()
