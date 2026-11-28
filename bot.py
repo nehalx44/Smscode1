@@ -289,6 +289,7 @@ class Engine:
         self.loop_task = None
         self.tasks = set()
         self.bg = set()
+        self.bal_check_at = 0.0
         self.last_error = ""
 
     def start(self, mode, targets):
@@ -297,6 +298,7 @@ class Engine:
         self.targets = targets
         self.stats = Counter()
         self.pause_until = 0.0
+        self.bal_check_at = 0.0
         self.last_error = ""
         self.loop_task = asyncio.create_task(self._loop())
 
@@ -367,12 +369,36 @@ class Engine:
             save_order(oid, phone, t["name"], price)
             outbox.send(card_text(phone, t["name"], price, ""), card_kb(oid, "wait"), save_for=oid)
 
+    def _check_balance(self):
+        now = time.monotonic()
+        if now < self.bal_check_at:
+            return
+        self.bal_check_at = now + 2
+        t = asyncio.create_task(self._balance_task())
+        self.bg.add(t)
+        t.add_done_callback(self.bg.discard)
+
+    async def _balance_task(self):
+        try:
+            b = await api.balance()
+            amount = Decimal(str(b["amount"]))
+            floor = min(Decimal(t["price"]) for t in self.targets)
+        except Exception:
+            return
+        # balance below the cheapest price you allow: nothing can be bought any more
+        if self.running and amount < floor:
+            self.halt(f"⛔ Balance finished (${b['amount']}). Auto stopped.")
+
     def _on_error(self, e):
         c = e.code
         if c == "NO_OFFER_AVAILABLE":
             self.stats["no_offer"] += 1
         elif c == "INSUFFICIENT_BALANCE":
-            self.halt("⛔ Balance finished. Auto stopped.")
+            # one pricier country must not stop the others: check the real balance first
+            self.stats["too_expensive"] += 1
+            self._check_balance()
+        elif c == "PROVIDER_ERROR" and "no numbers" in (e.message or "").lower():
+            self.stats["no_offer"] += 1
         elif c == "RATE_LIMIT_EXCEEDED" or e.status == 429:
             self.stats["rate_limited"] += 1
             self.pause_until = time.monotonic() + (e.retry_after or 5)
@@ -391,6 +417,8 @@ engine = Engine()
 def stats_text():
     s = engine.stats
     t = f"Bought: {s['bought']} · No offer: {s['no_offer']} · Errors: {s['errors']}"
+    if s["too_expensive"]:
+        t += f" · Over balance: {s['too_expensive']}"
     if engine.last_error:
         t += f"\nLast error: {html.escape(engine.last_error)}"
     return t
