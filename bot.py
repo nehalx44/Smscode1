@@ -3,12 +3,13 @@ import html
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
@@ -22,7 +23,6 @@ from aiogram.types import (
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
-    ReplyParameters,
 )
 
 from smscode import ApiError, SMSCode
@@ -57,7 +57,18 @@ db.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
 db.execute(
     """CREATE TABLE IF NOT EXISTS orders (
         id INTEGER PRIMARY KEY, msg_id INTEGER, phone TEXT, label TEXT,
-        price TEXT, rev INTEGER DEFAULT 0, done INTEGER DEFAULT 0, ts REAL)"""
+        price TEXT, rev INTEGER DEFAULT 0, done INTEGER DEFAULT 0, ts REAL,
+        otps TEXT DEFAULT '', state TEXT DEFAULT 'wait')"""
+)
+for _col in ("otps TEXT DEFAULT ''", "state TEXT DEFAULT 'wait'"):  # upgrade older DBs
+    try:
+        db.execute(f"ALTER TABLE orders ADD COLUMN {_col}")
+    except sqlite3.OperationalError:
+        pass
+db.execute(
+    """CREATE TABLE IF NOT EXISTS history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, phone TEXT, label TEXT,
+        price TEXT, code TEXT, ts REAL)"""
 )
 
 
@@ -73,11 +84,12 @@ def save_cfg(cfg):
     db.execute("INSERT OR REPLACE INTO kv (k, v) VALUES ('cfg', ?)", (json.dumps(cfg),))
 
 
-def save_order(oid, phone, label, price):
+def save_order(oid, phone, label, price, msg_id=None, otps=""):
     db.execute(
-        "INSERT OR REPLACE INTO orders (id, phone, label, price, rev, done, ts) "
-        "VALUES (?, ?, ?, ?, 0, 0, ?)",
-        (oid, phone, label, price, time.time()),
+        "INSERT OR REPLACE INTO orders "
+        "(id, msg_id, phone, label, price, rev, done, ts, otps, state) "
+        "VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, 'wait')",
+        (oid, msg_id, phone, label, price, time.time(), otps),
     )
 
 
@@ -115,32 +127,52 @@ def fmt_secs(s):
     return f"{s // 60}m {s % 60}s" if s >= 60 else f"{s}s"
 
 
-def number_text(label, phone, price, oid, status=None):
-    s = f"📱 <code>{phone}</code>\n{html.escape(label)} · ${price}\nOrder #{oid}"
-    if status:
-        s += f"\nStatus: <b>{status}</b>"
-    return s
+def card_text(phone, label, price, otps):
+    """number · country · price, then every OTP received on this number."""
+    t = f"<code>{phone}</code> · {html.escape(label)} · ${price}"
+    for x in (otps or "").split("\n"):
+        if x:
+            t += f"\n🔑 <code>{html.escape(x)}</code>"
+    return t
 
 
-def parse_line(line):
-    parts = line.strip().rsplit(None, 1)
-    if len(parts) != 2:
-        return None
-    name, p = parts
-    try:
-        price = Decimal(p.replace(",", "."))
-    except InvalidOperation:
-        return None
-    if price <= 0:
-        return None
-    return name.strip(), format(price.normalize(), "f")
+def card_kb(oid, state):
+    second = (
+        ("🔁 Another OTP", f"a:{oid}") if state == "otp" else ("⏳ Waiting for OTP", f"w:{oid}")
+    )
+    return ikb([("❌ Cancel", f"c:{oid}"), second])
+
+
+PRICE_RE = re.compile(r"^\d+(?:[.,]\d+)?$")
+SKIP_TOKENS = {"-", ":", "=", "–", "—", "|"}
+
+
+def parse_entries(text):
+    """'Iraq 0.75 Belarus 0.50' (one line or many) -> ([(name, price)], [errors])."""
+    entries, errors, words = [], [], []
+    for tok in text.replace("\n", " ").split():
+        tok = tok.strip(",;")
+        if not tok or tok in SKIP_TOKENS:
+            continue
+        if not PRICE_RE.match(tok):
+            words.append(tok)
+            continue
+        price = Decimal(tok.replace(",", "."))
+        if not words:
+            errors.append(f"{tok} (no country name before the price)")
+        elif price <= 0:
+            errors.append(f"{' '.join(words)} (price must be above 0)")
+        else:
+            entries.append((" ".join(words), format(price.normalize(), "f")))
+        words = []
+    if words:
+        errors.append(f"{' '.join(words)} (no price)")
+    return entries, errors
 
 
 async def find_countries(q):
     countries = [c for c in await cached("countries", 3600, api.countries) if c.get("active", True)]
     q = q.strip().lower()
-    if q.isdigit():
-        return [c for c in countries if c["id"] == int(q)]
     exact = [c for c in countries if c["name"].lower() == q]
     if exact:
         return exact
@@ -194,32 +226,32 @@ class Outbox:
     def __init__(self):
         self.q = asyncio.Queue()
 
-    def send(self, text, markup=None, reply_order=None, save_for=None):
-        self.q.put_nowait(
-            {"t": "send", "text": text, "kb": markup, "reply": reply_order, "save": save_for}
-        )
+    def send(self, text, markup=None, save_for=None):
+        self.q.put_nowait({"t": "send", "text": text, "kb": markup, "save": save_for})
 
     def edit(self, oid, text, markup=None):
         self.q.put_nowait({"t": "edit", "oid": oid, "text": text, "kb": markup})
 
+    def mk(self, oid, markup):
+        self.q.put_nowait({"t": "mk", "oid": oid, "kb": markup})
+
     async def _do(self, j):
         if j["t"] == "send":
-            kwargs = {}
-            if j["reply"]:
-                row = get_order_row(j["reply"])
-                if row and row["msg_id"]:
-                    kwargs["reply_parameters"] = ReplyParameters(
-                        message_id=row["msg_id"], allow_sending_without_reply=True
-                    )
-            m = await bot.send_message(ADMIN_ID, j["text"], reply_markup=j["kb"], **kwargs)
+            m = await bot.send_message(ADMIN_ID, j["text"], reply_markup=j["kb"])
             if j["save"]:
                 db.execute("UPDATE orders SET msg_id=? WHERE id=?", (m.message_id, j["save"]))
+            return
+        row = get_order_row(j["oid"])
+        if not (row and row["msg_id"]):
+            return
+        if j["t"] == "edit":
+            await bot.edit_message_text(
+                j["text"], chat_id=ADMIN_ID, message_id=row["msg_id"], reply_markup=j["kb"]
+            )
         else:
-            row = get_order_row(j["oid"])
-            if row and row["msg_id"]:
-                await bot.edit_message_text(
-                    j["text"], chat_id=ADMIN_ID, message_id=row["msg_id"], reply_markup=j["kb"]
-                )
+            await bot.edit_message_reply_markup(
+                chat_id=ADMIN_ID, message_id=row["msg_id"], reply_markup=j["kb"]
+            )
 
     async def worker(self):
         while True:
@@ -255,6 +287,7 @@ class Engine:
         self.pause_until = 0.0
         self.loop_task = None
         self.tasks = set()
+        self.bg = set()
         self.last_error = ""
 
     def start(self, mode, targets):
@@ -272,10 +305,23 @@ class Engine:
             self.loop_task.cancel()
             self.loop_task = None
 
+    async def drain(self, timeout=20):
+        """Wait for buy requests that were already sent, so counts and messages are final."""
+        pending = list(self.tasks)
+        if pending:
+            await asyncio.wait(pending, timeout=timeout)
+
     def halt(self, text):
         if self.running:
             self.stop()
-            outbox.send(f"{text}\n{stats_text()}")
+            t = asyncio.create_task(self._announce(text))
+            self.bg.add(t)
+            t.add_done_callback(self.bg.discard)
+
+    async def _announce(self, text):
+        await asyncio.sleep(0)
+        await self.drain()
+        outbox.send(f"{text}\n{stats_text()}")  # queued after every number already bought
 
     async def _loop(self):
         i = 0
@@ -314,11 +360,7 @@ class Engine:
             phone = o.get("phone_number", "?")
             price = (o.get("amount") or {}).get("amount", t["price"])
             save_order(oid, phone, t["name"], price)
-            outbox.send(
-                number_text(t["name"], phone, price, oid),
-                ikb([("❌ Cancel", f"c:{oid}")]),
-                save_for=oid,
-            )
+            outbox.send(card_text(phone, t["name"], price, ""), card_kb(oid, "wait"), save_for=oid)
 
     def _on_error(self, e):
         c = e.code
@@ -353,38 +395,37 @@ def stats_text():
 finalizing = set()
 
 
-async def on_sms(o, row):
+def handle_sms(o, row):
+    """New SMS on an order: add it under the number, save to history, show Another OTP."""
     oid = row["id"]
     code, msg = o.get("otp_code"), o.get("otp_message")
-    try:
-        full = await api.order(oid)
-    except ApiError:
-        full = {}
-    buttons = []
-    if full.get("can_finish", True):
-        buttons.append(("✅ Finish", f"f:{oid}"))
-    if full.get("can_resend"):
-        buttons.append(("📨 Resend", f"r:{oid}"))
-    text = f"📩 <code>{row['phone']}</code>\n"
-    if code:
-        text += f"🔑 OTP: <code>{html.escape(str(code))}</code>\n"
-    if msg:
-        text += html.escape(msg)
-    outbox.send(text, ikb(buttons) if buttons else None, reply_order=oid)
+    shown = str(code) if code else (msg or "")[:150].replace("\n", " ")
+    otps = ((row["otps"] or "") + "\n" + shown).strip("\n")
+    db.execute("UPDATE orders SET otps=?, state='otp' WHERE id=?", (otps, oid))
+    db.execute(
+        "INSERT INTO history (phone, label, price, code, ts) VALUES (?, ?, ?, ?, ?)",
+        (row["phone"], row["label"], row["price"], shown, time.time()),
+    )
+    outbox.edit(
+        oid, card_text(row["phone"], row["label"], row["price"], otps), card_kb(oid, "otp")
+    )
 
 
-async def finalize(row):
-    oid = row["id"]
+async def finalize(oid):
     try:
         o = await api.order(oid)
         status = o.get("status", "")
         if status in ("ACTIVE", "OTP_RECEIVED"):
             return
         mark_done(oid)
-        markup = None
-        if status == "COMPLETED" and o.get("can_reactivate"):
-            markup = ikb([("🔁 Another OTP", f"ra:{oid}")])
-        outbox.edit(oid, number_text(row["label"], row["phone"], row["price"], oid, status), markup)
+        row = get_order_row(oid)
+        had_otp = bool(row and (row["otps"] or "").strip())
+        if had_otp and o.get("can_reactivate"):
+            markup = ikb([("🔁 Another OTP", f"a:{oid}")])
+        else:
+            label = {"EXPIRED": "⌛ Expired", "CANCELED": "❌ Canceled"}.get(status, "✅ Done")
+            markup = ikb([(label, "x")])
+        outbox.mk(oid, markup)
     except ApiError:
         pass
     finally:
@@ -409,11 +450,11 @@ async def poller():
                 rev = o.get("sms_revision", 0)
                 if rev > row["rev"] and (o.get("otp_code") or o.get("otp_message")):
                     db.execute("UPDATE orders SET rev=? WHERE id=?", (rev, oid))
-                    asyncio.create_task(on_sms(o, row))
+                    handle_sms(o, row)
             for oid, row in rows.items():
                 if oid not in seen and oid not in finalizing and time.time() - row["ts"] > 5:
                     finalizing.add(oid)
-                    asyncio.create_task(finalize(row))
+                    asyncio.create_task(finalize(oid))
         except ApiError as e:
             if e.status == 429:
                 await asyncio.sleep(e.retry_after or 5)
@@ -472,7 +513,7 @@ def multi_view(cfg):
     multi = cfg["multi"]
     if multi:
         text = "🌐 <b>Multi List</b>\n" + "\n".join(
-            f"• {html.escape(c['name'])} ${c['price']} ({c['id']})" for c in multi
+            f"• {html.escape(c['name'])} ${c['price']}" for c in multi
         )
     else:
         text = "🌐 <b>Multi List</b>\n(empty)"
@@ -486,6 +527,13 @@ def multi_view(cfg):
         rows.append(pair)
     rows.append([("➕ Add / Update Country", "add")])
     return text, ikb(*rows)
+
+
+MULTI_PROMPT = (
+    "Send countries with prices, all at once. One line or many lines, both work:\n"
+    "<code>Iraq 0.75 Belarus 0.50 Ukraine 0.45</code>\n"
+    "A country already in the list gets its price updated."
+)
 
 
 @dp.message(CommandStart())
@@ -552,20 +600,19 @@ async def h_balance(m: Message):
 @dp.message(F.text == HIST)
 async def h_history(m: Message):
     W["mode"] = None
-    try:
-        orders = await api.orders(15)
-    except ApiError as e:
-        await m.answer(f"Error: {html.escape(str(e))}")
+    rows = db.execute(
+        "SELECT phone, label, price, code, MAX(ts) AS t, COUNT(*) AS n "
+        "FROM history GROUP BY phone ORDER BY t DESC LIMIT 20"
+    ).fetchall()
+    if not rows:
+        await m.answer("📊 No OTP received yet.")
         return
-    if not orders:
-        await m.answer("No orders yet.")
-        return
-    icons = {"ACTIVE": "🟡", "OTP_RECEIVED": "🟢", "COMPLETED": "✅", "CANCELED": "❌", "EXPIRED": "⌛"}
-    lines = [
-        f"{icons.get(o['status'], '•')} #{o['id']} <code>{o.get('phone_number', '?')}</code> "
-        f"{o['status']} ${(o.get('amount') or {}).get('amount', '?')}"
-        for o in orders
-    ]
+    lines = []
+    for r in rows:
+        line = f"<code>{r['phone']}</code> · {html.escape(r['label'])} · ${r['price']} · 🔑 <code>{html.escape(r['code'] or '')}</code>"
+        if r["n"] > 1:
+            line += f" (×{r['n']})"
+        lines.append(line)
     await m.answer("📊 <b>History</b>\n" + "\n".join(lines))
 
 
@@ -623,48 +670,48 @@ async def h_stop(m: Message):
         await m.answer("Not running.", reply_markup=MAIN_KB)
         return
     engine.stop()
-    await m.answer("⏹ Stopped.\n" + stats_text(), reply_markup=MAIN_KB)
+    await m.answer("⏹ Stopping…", reply_markup=MAIN_KB)
+    await engine.drain()
+    outbox.send("⏹ Stopped.\n" + stats_text())  # after every number already bought
 
 
 @dp.message(F.text & ~F.text.startswith("/"))
 async def h_text(m: Message):
     mode = W["mode"]
     if mode == "single":
-        parsed = parse_line(m.text.splitlines()[0])
-        if not parsed:
+        entries, _ = parse_entries(m.text)
+        if not entries:
             await m.answer("Format: <code>Country price</code> (e.g. <code>Ukraine 0.45</code>)")
             return
-        country, err = await pick_country(parsed[0])
+        name, price = entries[0]
+        country, err = await pick_country(name)
         if err:
-            await m.answer(f"✖ {html.escape(err)}")
+            await m.answer(f"✖ {html.escape(name)}: {html.escape(err)}")
             return
         cfg = load_cfg()
-        cfg["single"] = {"id": country["id"], "name": country["name"], "price": parsed[1]}
+        cfg["single"] = {"id": country["id"], "name": country["name"], "price": price}
         save_cfg(cfg)
         W["mode"] = None
-        await m.answer(f"✅ Single: {country['name']} ${parsed[1]}", reply_markup=MAIN_KB)
+        await m.answer(f"✅ Single: {country['name']} ${price}", reply_markup=MAIN_KB)
     elif mode == "multi_add":
+        entries, errors = parse_entries(m.text)
         cfg = load_cfg()
-        report = []
-        for line in m.text.splitlines():
-            if not line.strip():
-                continue
-            parsed = parse_line(line)
-            if not parsed:
-                report.append(f"✖ {html.escape(line)} (use: Country price)")
-                continue
-            country, err = await pick_country(parsed[0])
+        saved = 0
+        for name, price in entries:
+            country, err = await pick_country(name)
             if err:
-                report.append(f"✖ {html.escape(line)} ({html.escape(err)})")
+                errors.append(f"{name} ({err})")
                 continue
             cfg["multi"] = [c for c in cfg["multi"] if c["id"] != country["id"]]
-            cfg["multi"].append({"id": country["id"], "name": country["name"], "price": parsed[1]})
-            report.append(f"✔ {html.escape(country['name'])} ${parsed[1]}")
+            cfg["multi"].append({"id": country["id"], "name": country["name"], "price": price})
+            saved += 1
         save_cfg(cfg)
         W["mode"] = None
-        await m.answer("\n".join(report), reply_markup=MAIN_KB)
         text, markup = multi_view(cfg)
-        await m.answer(text, reply_markup=markup)
+        head = f"✅ Saved {saved} {'country' if saved == 1 else 'countries'}\n\n"
+        if errors:
+            text += "\n\n⚠️ Not saved:\n" + "\n".join(f"• {html.escape(e)}" for e in errors)
+        await m.answer(head + text, reply_markup=markup)
     else:
         await m.answer("Use the buttons below.", reply_markup=MAIN_KB)
 
@@ -690,10 +737,7 @@ async def cb_service(cb: CallbackQuery):
 async def cb_add(cb: CallbackQuery):
     W["mode"] = "multi_add"
     await cb.answer()
-    await cb.message.answer(
-        "Send countries, one per line:\n<code>Ukraine 0.45\nTaiwan 0.45</code>\n"
-        "(sending an existing country updates its price)"
-    )
+    await cb.message.answer(MULTI_PROMPT)
 
 
 @dp.callback_query(F.data.startswith("del:"))
@@ -710,9 +754,23 @@ async def cb_del(cb: CallbackQuery):
         pass
 
 
+@dp.callback_query(F.data == "x")
+async def cb_noop(cb: CallbackQuery):
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("w:"))
+async def cb_waiting(cb: CallbackQuery):
+    await cb.answer("Waiting for OTP…")
+
+
 @dp.callback_query(F.data.startswith("c:"))
 async def cb_cancel(cb: CallbackQuery):
     oid = int(cb.data[2:])
+    row = get_order_row(oid)
+    if row and (row["otps"] or "").strip():
+        await cb.answer("Can't cancel after an OTP was received.", show_alert=True)
+        return
     try:
         r = await api.cancel(oid)
     except ApiError as e:
@@ -726,91 +784,72 @@ async def cb_cancel(cb: CallbackQuery):
     mark_done(oid)
     refund = (r.get("refund_amount") or {}).get("amount", "?")
     await cb.answer(f"Canceled. Refunded ${refund}", show_alert=True)
+    try:
+        await cb.message.edit_reply_markup(reply_markup=ikb([("❌ Canceled", "x")]))
+    except TelegramAPIError:
+        pass
+
+
+@dp.callback_query(F.data.startswith("a:"))
+async def cb_another(cb: CallbackQuery):
+    """Another OTP on the same number. Order still active: ask for a resend and wait for the
+    next SMS. Order already ended: reactivate the number (charged by the site)."""
+    oid = int(cb.data[2:])
     row = get_order_row(oid)
-    if row:
+    if not row:
+        await cb.answer("Order not found", show_alert=True)
+        return
+    try:
+        o = await api.order(oid)
+    except ApiError as e:
+        await cb.answer(e.message or e.code, show_alert=True)
+        return
+    status = o.get("status", "")
+    if status in ("ACTIVE", "OTP_RECEIVED"):
+        note = "Waiting for the next OTP"
+        if o.get("can_resend"):
+            try:
+                r = await api.resend(oid)
+                if r.get("resent"):
+                    note = "Resend requested. Waiting for the next OTP"
+            except ApiError:
+                pass
+        db.execute("UPDATE orders SET state='wait' WHERE id=?", (oid,))
+        await cb.answer(note)
         try:
-            await cb.message.edit_text(
-                number_text(row["label"], row["phone"], row["price"], oid, "CANCELED")
-            )
+            await cb.message.edit_reply_markup(reply_markup=card_kb(oid, "wait"))
         except TelegramAPIError:
             pass
-
-
-@dp.callback_query(F.data.startswith("f:"))
-async def cb_finish(cb: CallbackQuery):
-    oid = int(cb.data[2:])
-    try:
-        await api.finish(oid)
-    except ApiError as e:
-        await cb.answer(e.message or e.code, show_alert=True)
         return
-    await cb.answer("Finished")
-    markup = None
-    try:
-        if (await api.order(oid)).get("can_reactivate"):
-            markup = ikb([("🔁 Another OTP", f"ra:{oid}")])
-    except ApiError:
-        pass
-    try:
-        await cb.message.edit_reply_markup(reply_markup=markup)
-    except TelegramAPIError:
-        pass
-
-
-@dp.callback_query(F.data.startswith("r:"))
-async def cb_resend(cb: CallbackQuery):
-    oid = int(cb.data[2:])
-    try:
-        r = await api.resend(oid)
-    except ApiError as e:
-        await cb.answer(e.message or e.code, show_alert=True)
-        return
-    await cb.answer(
-        "SMS resend requested" if r.get("resent") else "This platform does not support resend",
-        show_alert=True,
-    )
-
-
-@dp.callback_query(F.data.startswith("ra:"))
-async def cb_reactivate_preview(cb: CallbackQuery):
-    oid = int(cb.data[3:])
-    try:
-        cost = await api.reactivate_cost(oid)
-    except ApiError as e:
-        await cb.answer(e.message or e.code, show_alert=True)
-        return
-    await cb.answer()
-    row = get_order_row(oid)
-    phone = row["phone"] if row else "this number"
-    await cb.message.answer(
-        f"Another OTP on <code>{phone}</code> costs <b>${cost['amount']}</b>.",
-        reply_markup=ikb([("✅ Confirm", f"rc:{oid}")]),
-    )
-
-
-@dp.callback_query(F.data.startswith("rc:"))
-async def cb_reactivate(cb: CallbackQuery):
-    oid = int(cb.data[3:])
-    try:
-        data = await api.reactivate(oid, uuid.uuid4().hex)
-    except ApiError as e:
-        await cb.answer(e.message or e.code, show_alert=True)
-        return
-    await cb.answer("Reactivated")
-    old = get_order_row(oid)
-    label = old["label"] if old else "Reactivated"
-    for o in data.get("orders", []):
-        nid = o["id"]
-        phone = o.get("phone_number", old["phone"] if old else "?")
-        price = (o.get("amount") or {}).get("amount", "?")
-        save_order(nid, phone, label, price)
-        outbox.send(
-            number_text(label, phone, price, nid), ikb([("❌ Cancel", f"c:{nid}")]), save_for=nid
+    if status == "COMPLETED" and o.get("can_reactivate"):
+        try:
+            data = await api.reactivate(oid, uuid.uuid4().hex)
+        except ApiError as e:
+            await cb.answer(e.message or e.code, show_alert=True)
+            return
+        orders = data.get("orders", [])
+        if not orders:
+            await cb.answer("Reactivation failed", show_alert=True)
+            return
+        no = orders[0]
+        nid = no["id"]
+        price = (no.get("amount") or {}).get("amount", row["price"])
+        save_order(
+            nid,
+            no.get("phone_number", row["phone"]),
+            row["label"],
+            row["price"],
+            msg_id=row["msg_id"],
+            otps=row["otps"] or "",
         )
-    try:
-        await cb.message.edit_reply_markup(reply_markup=None)
-    except TelegramAPIError:
-        pass
+        mark_done(oid)
+        await cb.answer(f"Reactivated · ${price}")
+        try:
+            await cb.message.edit_reply_markup(reply_markup=card_kb(nid, "wait"))
+        except TelegramAPIError:
+            pass
+        return
+    await cb.answer("This number can't receive another OTP.", show_alert=True)
 
 
 # ───────────────────────── main ─────────────────────────
