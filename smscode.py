@@ -16,7 +16,7 @@ class SMSCode:
         self.http = httpx.AsyncClient(
             base_url=base_url,
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-            timeout=httpx.Timeout(15.0, connect=5.0),
+            timeout=httpx.Timeout(10.0, connect=5.0),
             limits=httpx.Limits(max_connections=60, max_keepalive_connections=30),
         )
 
